@@ -6,6 +6,7 @@ import numpy as np
 # ==============================================================================
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
+SCENES_DIR = PROJECT_ROOT / "scenes"
 
 # ==============================================================================
 # PARAMETRY SPRZĘTOWE: MacBook Air 13.3" (M1)
@@ -136,3 +137,15 @@ COLOR_WHITE  = (230, 230, 230)
 COLOR_RED    = ( 30,  30, 220)
 COLOR_ORANGE = ( 20, 120, 235)
 COLOR_BLACK  = ( 20,  20,  20)
+
+# ==============================================================================
+# PARAMETRY SCEN CAD (IMPORT STL / OBJ W SKALI 1:1 MM) I PRZESUWANIA OBIEKTÓW
+# ==============================================================================
+CAD_DEFAULT_Z_CENTER_MM = -120.0
+CAD_MIN_GLASS_CLEARANCE_MM = 20.0
+CAD_MAX_FACES = 15_000
+CAD_DEFAULT_COLOR_BGR = (195, 190, 185)
+
+OBJECT_MOVE_STEP_MM = 10.0          # Krok przesunięcia obiektu pojedynczym naciśnięciem (10 mm)
+OBJECT_HOLD_SPEED_MM_S = 150.0      # Prędkość przesuwania przy przytrzymaniu klawisza Shift (mm/s)
+NEAR_PLANE_CLEARANCE_MM = 25.0      # Minimalny odstęp przed okiem (clipping), bez blokady przed ekranem Z > 0

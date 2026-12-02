@@ -1,8 +1,9 @@
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional
 import cv2
 import numpy as np
 
+from src.cad_loader import CadMesh
 from src.config import (
     COLOR_BLACK,
     COLOR_BLUE,
@@ -14,8 +15,7 @@ from src.config import (
     CUBE_CENTER_POS,
     CUBE_LEFT_POS,
     CUBE_RIGHT_POS,
-    HH,
-    HW,
+    NEAR_PLANE_CLEARANCE_MM,
     ROOM_BACK_Z,
     RUBIK_SIZE,
     SCREEN_HEIGHT_MM,
@@ -35,7 +35,6 @@ def build_rubik_mesh(center_pos: np.ndarray, size: float = RUBIK_SIZE) -> List[d
     cx, cy, cz = center_pos
     hs = size / 2.0
 
-    # Definicje 6 głównych ścian: (baza, wektor_u, wektor_v, normalna, kolor_naklejek)
     face_configs = [
         # Przód (+Z)
         (np.array([cx - hs, cy - hs, cz + hs]), np.array([size, 0, 0]), np.array([0, size, 0]), np.array([0, 0, 1.0]), COLOR_BLUE),
@@ -114,11 +113,11 @@ def project_off_axis(
     u = ((x_scr + hw) / screen_w_mm) * win_w
     v = ((hh - y_scr) / screen_h_mm) * win_h
 
-    return np.column_stack((u, v)).astype(np.int32)
+    return np.column_stack((np.clip(u, -1e6, 1e6), np.clip(v, -1e6, 1e6))).astype(np.int32)
 
 
 class VirtualWindowRenderer:
-    """Silnik rzutowania off-axis symulujący wirtualne okno 3D ze sceną kostek Rubika."""
+    """Silnik rzutowania off-axis obsługujący scenę kostek Rubika oraz modele CAD (1:1 mm)."""
 
     def __init__(
         self,
@@ -126,6 +125,8 @@ class VirtualWindowRenderer:
         win_h: int = WIN_H,
         screen_w_mm: float = SCREEN_WIDTH_MM,
         screen_h_mm: float = SCREEN_HEIGHT_MM,
+        cad_meshes: Optional[List[CadMesh]] = None,
+        initial_scene_idx: int = 0,
     ):
         self.win_w = win_w
         self.win_h = win_h
@@ -134,12 +135,19 @@ class VirtualWindowRenderer:
         self.hw = screen_w_mm / 2.0
         self.hh = screen_h_mm / 2.0
 
+        # Scena 0: 3 kostki Rubika; Sceny 1..N: modele CAD z katalogu scenes/
+        self.cad_meshes: List[CadMesh] = list(cad_meshes) if cad_meshes else []
+        self.total_scenes: int = 1 + len(self.cad_meshes)
+        self.active_scene_idx: int = initial_scene_idx % self.total_scenes
+        self.two_sided_cad: bool = False
+        self.rubik_offset_mm: np.ndarray = np.zeros(3, dtype=np.float64)
+
         # Siatki 3 kostek Rubika
         self.center_cube_mesh = build_rubik_mesh(CUBE_CENTER_POS)
         self.left_cube_mesh   = build_rubik_mesh(CUBE_LEFT_POS)
         self.right_cube_mesh  = build_rubik_mesh(CUBE_RIGHT_POS)
 
-        # Prekalkulacja geometrii siatki stołu (jedno rzutowanie dla wszystkich odcinków)
+        # Prekalkulacja geometrii siatki stołu (oczko 50x50 mm)
         grid_pts = []
         grid_styles = []
         for z_grid in np.arange(0.0, -TABLE_DEPTH_MM - 1.0, -50.0):
@@ -161,6 +169,75 @@ class VirtualWindowRenderer:
         self._last_render_t: Optional[float] = None
         self._fps_smooth: float = 0.0
 
+    @property
+    def active_cad_mesh(self) -> Optional[CadMesh]:
+        """Zwraca aktywny model CAD lub None, jeśli wybrana jest scena kostek Rubika."""
+        if self.active_scene_idx == 0:
+            return None
+        return self.cad_meshes[self.active_scene_idx - 1]
+
+    def current_scene_label(self) -> str:
+        mesh = self.active_cad_mesh
+        if mesh is None:
+            return "Kostki Rubika 57mm"
+        return f"CAD: {mesh.name}"
+
+    def next_scene(self) -> str:
+        """Przełącza na kolejną scenę."""
+        self.active_scene_idx = (self.active_scene_idx + 1) % self.total_scenes
+        label = self.current_scene_label()
+        print(f"[Scena {self.active_scene_idx + 1}/{self.total_scenes}] {label}")
+        return label
+
+    def prev_scene(self) -> str:
+        """Przełącza na poprzednią scenę."""
+        self.active_scene_idx = (self.active_scene_idx - 1) % self.total_scenes
+        label = self.current_scene_label()
+        print(f"[Scena {self.active_scene_idx + 1}/{self.total_scenes}] {label}")
+        return label
+
+    def toggle_cad_up_axis(self) -> None:
+        """Przełącza oś pionową aktywnego modelu CAD (Y-up <-> Z-up) przy zachowaniu skali 1:1 mm."""
+        mesh = self.active_cad_mesh
+        if mesh is None:
+            return
+        mesh.toggle_up_axis()
+        axis_name = "Z-up -> Y-up" if mesh.z_up else "Y-up"
+        dx, dy, dz = mesh.dims_mm
+        print(f"[CAD] Os pionowa '{mesh.name}': {axis_name} | Wymiary 1:1: {dx:.1f}x{dy:.1f}x{dz:.1f} mm")
+
+    def rotate_cad_yaw(self) -> None:
+        """Obraca aktywny model CAD o 90 stopni wokół pionowej osi stołu (Y)."""
+        mesh = self.active_cad_mesh
+        if mesh is None:
+            return
+        mesh.rotate_yaw_90()
+        print(f"[CAD] Obrot '{mesh.name}' na stole: {mesh.yaw_steps * 90} st")
+
+    def toggle_two_sided_cad(self) -> None:
+        """Włącza/wyłącza dwustronne rysowanie ścianek dla cienkich powierzchni CAD."""
+        self.two_sided_cad = not self.two_sided_cad
+        state = "WLACZONE" if self.two_sided_cad else "WYLACZONE (backface culling)"
+        print(f"[CAD] Rysowanie dwustronne scianek: {state}")
+
+    def move_active_object(self, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0) -> None:
+        """Przesuwa swobodnie aktywny obiekt (również przed płaszczyznę ekranu Z > 0)."""
+        mesh = self.active_cad_mesh
+        if mesh is None:
+            self.rubik_offset_mm = self.rubik_offset_mm + np.array([dx, dy, dz], dtype=np.float64)
+        else:
+            mesh.translate(dx=dx, dy=dy, dz=dz)
+
+    def reset_active_object_position(self) -> None:
+        """Przywraca domyślną pozycję aktywnego obiektu na blacie stołu."""
+        mesh = self.active_cad_mesh
+        if mesh is None:
+            self.rubik_offset_mm = np.zeros(3, dtype=np.float64)
+            print("[Scena] Zresetowano pozycje kostek Rubika.")
+        else:
+            mesh.reset_offset()
+            print(f"[CAD] Zresetowano pozycje modelu '{mesh.name}'.")
+
     def project(self, points_3d: np.ndarray, eye_pos: np.ndarray) -> np.ndarray:
         """Rzutuje punkty 3D na piksele okna w oparciu o pozycję oka."""
         return project_off_axis(
@@ -170,6 +247,287 @@ class VirtualWindowRenderer:
             win_h=self.win_h,
             screen_w_mm=self.screen_w_mm,
             screen_h_mm=self.screen_h_mm,
+        )
+
+    def _draw_screen_frame_z0(self, canvas: np.ndarray) -> None:
+        """Rysuje ramkę wirtualnego okna oraz linię styku stołu z szybą dokładnie w warstwie Z = 0."""
+        cv2.rectangle(canvas, (0, 0), (self.win_w - 1, self.win_h - 1), (180, 180, 180), 3)
+        cv2.line(canvas, (0, self.win_h - 2), (self.win_w, self.win_h - 2), (0, 240, 255), 4)
+
+    @staticmethod
+    def _draw_rubik_poly_list(canvas: np.ndarray, polys: List[dict]) -> None:
+        for poly_item in polys:
+            cv2.fillPoly(canvas, [poly_item['base_poly']], COLOR_BLACK)
+            cv2.polylines(canvas, [poly_item['base_poly']], isClosed=True, color=(10, 10, 10), thickness=2, lineType=cv2.LINE_AA)
+            cv2.fillPoly(canvas, poly_item['stickers'], poly_item['sticker_col'])
+            cv2.polylines(canvas, poly_item['stickers'], isClosed=True, color=(15, 15, 15), thickness=1, lineType=cv2.LINE_AA)
+
+    def _render_rubik_scene(self, canvas: np.ndarray, eye_pos: np.ndarray) -> None:
+        """Renderuje scenę testową trzech kostek Rubika 57 mm z podziałem na Z <= 0 i Z > 0."""
+        render_polys = []
+        all_cubes = [
+            ("Centralna", self.center_cube_mesh),
+            ("Lewa", self.left_cube_mesh),
+            ("Prawa", self.right_cube_mesh),
+        ]
+
+        left_visible = False
+        right_visible = False
+        offset = self.rubik_offset_mm
+        near_limit_z = max(float(eye_pos[2]), 80.0) - NEAR_PLANE_CLEARANCE_MM
+
+        for cube_name, cube_mesh in all_cubes:
+            for face_data in cube_mesh:
+                quad_3d = face_data['base_quad'] + offset
+                if float(quad_3d[:, 2].max()) >= near_limit_z:
+                    continue
+
+                normal = face_data['normal']
+                center = face_data['center'] + offset
+                view_vec = eye_pos - center
+
+                if np.dot(normal, view_vec) > 0:
+                    dist = float(np.linalg.norm(view_vec))
+                    proj_base = self.project(quad_3d, eye_pos)
+                    proj_stickers = list(
+                        self.project((face_data['stickers_arr'] + offset).reshape(-1, 3), eye_pos).reshape(9, 4, 2)
+                    )
+
+                    if cube_name == "Lewa":
+                        for pt in proj_base:
+                            if 0 <= pt[0] < self.win_w and 0 <= pt[1] < self.win_h:
+                                left_visible = True
+                    elif cube_name == "Prawa":
+                        for pt in proj_base:
+                            if 0 <= pt[0] < self.win_w and 0 <= pt[1] < self.win_h:
+                                right_visible = True
+
+                    render_polys.append({
+                        'dist': dist,
+                        'center_z': float(center[2]),
+                        'base_poly': proj_base,
+                        'stickers': proj_stickers,
+                        'sticker_col': face_data['sticker_col'],
+                    })
+
+        render_polys.sort(key=lambda item: item['dist'], reverse=True)
+        behind_polys = [p for p in render_polys if p['center_z'] <= 0.0]
+        front_polys = [p for p in render_polys if p['center_z'] > 0.0]
+
+        # 1. Ścianki za szybą (Z <= 0)
+        self._draw_rubik_poly_list(canvas, behind_polys)
+        # 2. Płaszczyzna szyby ekranu i krawędź blatu (Z = 0)
+        self._draw_screen_frame_z0(canvas)
+        # 3. Ścianki wysunięte przed ekran (Z > 0) rysowane NA WIERZCHU ramki Z = 0
+        self._draw_rubik_poly_list(canvas, front_polys)
+
+        # HUD sceny mierzalnej
+        scene_prefix = f"[1/{self.total_scenes}] " if self.total_scenes > 1 else ""
+        cv2.putText(
+            canvas,
+            f"{scene_prefix}SCENA MIERZALNA: KOSTKI RUBIKA 57mm (1:1)",
+            (25, 38),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+        t_eye = f"Pozycja oka: X: {eye_pos[0]:+5.1f} mm | Y: {eye_pos[1]:+5.1f} mm | Z: {eye_pos[2]:5.1f} mm"
+        cv2.putText(canvas, t_eye, (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (220, 220, 220), 1, cv2.LINE_AA)
+
+        cv2.putText(
+            canvas,
+            "Kostka centralna (Z=0mm przy szybie): WIDOCZNA",
+            (25, 100),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (100, 255, 100),
+            2,
+            cv2.LINE_AA,
+        )
+
+        col_l = (100, 255, 100) if left_visible else (140, 140, 150)
+        status_l = "WIDOCZNA!" if left_visible else "UKRYTA (wychyl sie w PRAWO!)"
+        cv2.putText(
+            canvas,
+            f"Lewa kostka (X=-205mm): {status_l}",
+            (25, 126),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            col_l,
+            2,
+            cv2.LINE_AA,
+        )
+
+        col_r = (100, 255, 100) if right_visible else (140, 140, 150)
+        status_r = "WIDOCZNA!" if right_visible else "UKRYTA (wychyl sie w LEWO!)"
+        cv2.putText(
+            canvas,
+            f"Prawa kostka (X=+205mm): {status_r}",
+            (25, 152),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            col_r,
+            2,
+            cv2.LINE_AA,
+        )
+
+        if np.linalg.norm(offset) > 1e-3:
+            cv2.putText(
+                canvas,
+                f"Przesuniecie: dX={offset[0]:+.0f} | dY={offset[1]:+.0f} | dZ={offset[2]:+.0f} mm ([0] reset)",
+                (25, 178),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (0, 220, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        scene_hint = f" | [n/p] Scena ({len(self.cad_meshes)} CAD)" if self.total_scenes > 1 else ""
+        cv2.putText(
+            canvas,
+            f"[f] Pelny ekran | [Strzalki] Przod/Tyl/Boki | [Spacja/Shift] Gora/Dol | [0] Reset{scene_hint}",
+            (25, self.win_h - 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.49,
+            (170, 210, 220),
+            1,
+            cv2.LINE_AA,
+        )
+
+    def _render_cad_scene(self, canvas: np.ndarray, mesh: CadMesh, eye_pos: np.ndarray) -> None:
+        """Renderuje siatkę trójkątów modelu CAD z podziałem na warstwy Z <= 0 oraz Z > 0 (przed ekranem)."""
+        near_limit_z = max(float(eye_pos[2]), 80.0) - NEAR_PLANE_CLEARANCE_MM
+        verts_z = mesh.vertices[:, 2]
+        near_ok = verts_z[mesh.faces].max(axis=1) < near_limit_z
+
+        view_vecs = eye_pos - mesh.centers
+        if self.two_sided_cad:
+            cull_ok = np.ones(len(mesh.faces), dtype=bool)
+        else:
+            cull_ok = np.einsum("ij,ij->i", mesh.normals, view_vecs) > 0.0
+            if not np.any(cull_ok):
+                cull_ok = np.ones(len(mesh.faces), dtype=bool)
+
+        vis_mask = cull_ok & near_ok
+        drawn_count = 0
+
+        if np.any(vis_mask):
+            proj_verts = self.project(mesh.vertices, eye_pos)
+            vis_faces = mesh.faces[vis_mask]
+            vis_tris = proj_verts[vis_faces]
+
+            xs = vis_tris[:, :, 0]
+            ys = vis_tris[:, :, 1]
+            in_view = (
+                (xs.max(axis=1) >= 0)
+                & (xs.min(axis=1) < self.win_w)
+                & (ys.max(axis=1) >= 0)
+                & (ys.min(axis=1) < self.win_h)
+            )
+
+            drawn_count = int(np.count_nonzero(in_view))
+            if drawn_count > 0:
+                vis_tris = vis_tris[in_view]
+                vis_views = view_vecs[vis_mask][in_view]
+                vis_cols = mesh.shaded_colors_bgr[vis_mask][in_view]
+                vis_cz = mesh.centers[vis_mask][in_view, 2]
+
+                dists_sq = np.einsum("ij,ij->i", vis_views, vis_views)
+                order = np.argsort(dists_sq)[::-1]
+
+                sorted_tris = np.ascontiguousarray(vis_tris[order], dtype=np.int32)
+                sorted_cols = vis_cols[order].tolist()
+                sorted_cz = vis_cz[order]
+
+                # 1. Trójkąty za szybą ekranu (Z <= 0)
+                for idx in range(drawn_count):
+                    if sorted_cz[idx] <= 0.0:
+                        cv2.fillConvexPoly(canvas, sorted_tris[idx], sorted_cols[idx], lineType=cv2.LINE_8)
+
+                # 2. Ramka okna i linia styku stołu z szybą (płaszczyzna Z = 0)
+                self._draw_screen_frame_z0(canvas)
+
+                # 3. Trójkąty wysunięte PRZED ekran (Z > 0) - rysowane na wierzchu ramki Z = 0
+                for idx in range(drawn_count):
+                    if sorted_cz[idx] > 0.0:
+                        cv2.fillConvexPoly(canvas, sorted_tris[idx], sorted_cols[idx], lineType=cv2.LINE_8)
+            else:
+                self._draw_screen_frame_z0(canvas)
+        else:
+            self._draw_screen_frame_z0(canvas)
+
+        # HUD diagnostyczny modelu CAD
+        cv2.putText(
+            canvas,
+            f"[{self.active_scene_idx + 1}/{self.total_scenes}] SCENA CAD: {mesh.name} (1:1 mm)",
+            (25, 38),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+        t_eye = f"Pozycja oka: X: {eye_pos[0]:+5.1f} mm | Y: {eye_pos[1]:+5.1f} mm | Z: {eye_pos[2]:5.1f} mm"
+        cv2.putText(canvas, t_eye, (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (220, 220, 220), 1, cv2.LINE_AA)
+
+        dx, dy, dz = mesh.dims_mm
+        cv2.putText(
+            canvas,
+            f"Wymiary 1:1: {dx:.1f} x {dy:.1f} x {dz:.1f} mm (oczko siatki stolu: 50x50 mm)",
+            (25, 100),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.54,
+            (100, 255, 100),
+            2,
+            cv2.LINE_AA,
+        )
+
+        axis_str = "Z-up" if mesh.z_up else "Y-up"
+        cull_str = "2-stronne" if self.two_sided_cad else "1-stronne"
+        cv2.putText(
+            canvas,
+            f"Trojkaty: {drawn_count}/{len(mesh.faces)} | Os: {axis_str} | Obrot: {mesh.yaw_steps * 90} st | {cull_str}",
+            (25, 126),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            (195, 200, 210),
+            1,
+            cv2.LINE_AA,
+        )
+
+        ox, oy, oz = mesh.user_offset_mm
+        max_z = float(verts_z.max())
+        min_y = float(mesh.vertices[:, 1].min())
+        if np.linalg.norm(mesh.user_offset_mm) > 1e-3 or max_z > 0.0:
+            front_info = ""
+            if max_z > 1.0:
+                lift_hint = " -> uzyj [Spacja], by uniesc nad dolna ramke" if min_y < -45.0 else ""
+                front_info = f" | PRZED EKRANEM (Z={max_z:+.0f} mm){lift_hint}"
+            cv2.putText(
+                canvas,
+                f"Przesuniecie: dX={ox:+.0f} | dY={oy:+.0f} | dZ={oz:+.0f} mm ([0] reset){front_info}",
+                (25, 152),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (0, 220, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        cv2.putText(
+            canvas,
+            "[f] Pelny ekran | [Strzalki] Przod/Tyl/Boki | [Spacja/Shift] Gora/Dol | [0] Reset | [n/p] Scena | [u/r] Os/Obrot",
+            (25, self.win_h - 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.47,
+            (170, 210, 220),
+            1,
+            cv2.LINE_AA,
         )
 
     def render(
@@ -212,118 +570,14 @@ class VirtualWindowRenderer:
             p1 = (int(pts_gl[2 * idx + 1, 0]), int(pts_gl[2 * idx + 1, 1]))
             cv2.line(canvas, p0, p1, col_line, thick, cv2.LINE_AA)
 
-        # 3. Zbieranie wszystkich ścian kostek i sortowanie algorytmem malarza
-        render_polys = []
-        all_cubes = [
-            ("Centralna", self.center_cube_mesh),
-            ("Lewa", self.left_cube_mesh),
-            ("Prawa", self.right_cube_mesh),
-        ]
+        # 3. Aktywna scena 3D (wewnętrznie rozdziela Z <= 0, ramkę Z = 0 oraz obiekty przed ekranem Z > 0)
+        cad_mesh = self.active_cad_mesh
+        if cad_mesh is None:
+            self._render_rubik_scene(canvas, eye_pos)
+        else:
+            self._render_cad_scene(canvas, cad_mesh, eye_pos)
 
-        left_visible = False
-        right_visible = False
-
-        for cube_name, cube_mesh in all_cubes:
-            for face_data in cube_mesh:
-                normal = face_data['normal']
-                center = face_data['center']
-                view_vec = eye_pos - center
-
-                # Backface culling: rysuj tylko ściany zwrócone ku oku
-                if np.dot(normal, view_vec) > 0:
-                    dist = float(np.linalg.norm(view_vec))
-                    proj_base = self.project(face_data['base_quad'], eye_pos)
-                    proj_stickers = list(
-                        self.project(face_data['stickers_arr'].reshape(-1, 3), eye_pos).reshape(9, 4, 2)
-                    )
-
-                    if cube_name == "Lewa":
-                        for pt in proj_base:
-                            if 0 <= pt[0] < self.win_w and 0 <= pt[1] < self.win_h:
-                                left_visible = True
-                    elif cube_name == "Prawa":
-                        for pt in proj_base:
-                            if 0 <= pt[0] < self.win_w and 0 <= pt[1] < self.win_h:
-                                right_visible = True
-
-                    render_polys.append({
-                        'dist': dist,
-                        'base_poly': proj_base,
-                        'stickers': proj_stickers,
-                        'sticker_col': face_data['sticker_col'],
-                    })
-
-        # Sortowanie od najdalszych do najbliższych
-        render_polys.sort(key=lambda item: item['dist'], reverse=True)
-
-        for poly_item in render_polys:
-            # Czarny plastik bryły
-            cv2.fillPoly(canvas, [poly_item['base_poly']], COLOR_BLACK)
-            cv2.polylines(canvas, [poly_item['base_poly']], isClosed=True, color=(10, 10, 10), thickness=2, lineType=cv2.LINE_AA)
-
-            # 9 kolorowych naklejek narysowanych jednym wywołaniem fillPoly + polylines
-            cv2.fillPoly(canvas, poly_item['stickers'], poly_item['sticker_col'])
-            cv2.polylines(canvas, poly_item['stickers'], isClosed=True, color=(15, 15, 15), thickness=1, lineType=cv2.LINE_AA)
-
-        # 4. Krawędź fizycznego okna (rama monitora)
-        cv2.rectangle(canvas, (0, 0), (self.win_w - 1, self.win_h - 1), (180, 180, 180), 3)
-        # Linia styku ekranu ze stołem (Z = 0)
-        cv2.line(canvas, (0, self.win_h - 2), (self.win_w, self.win_h - 2), (0, 240, 255), 4)
-
-        # 5. Mierzalny HUD diagnostyczny
-        cv2.putText(
-            canvas,
-            "SCENA MIERZALNA: KOSTKI RUBIKA 57mm (1:1)",
-            (25, 38),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (0, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-
-        t_eye = f"Pozycja oka: X: {eye_pos[0]:+5.1f} mm | Y: {eye_pos[1]:+5.1f} mm | Z: {eye_pos[2]:5.1f} mm"
-        cv2.putText(canvas, t_eye, (25, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (220, 220, 220), 1, cv2.LINE_AA)
-
-        # Status widoczności kostek
-        cv2.putText(
-            canvas,
-            "Kostka centralna (Z=0mm przy szybie): WIDOCZNA",
-            (25, 100),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (100, 255, 100),
-            2,
-            cv2.LINE_AA,
-        )
-
-        col_l = (100, 255, 100) if left_visible else (140, 140, 150)
-        status_l = "WIDOCZNA!" if left_visible else "UKRYTA (wychyl sie w PRAWO!)"
-        cv2.putText(
-            canvas,
-            f"Lewa kostka (X=-205mm): {status_l}",
-            (25, 126),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            col_l,
-            2,
-            cv2.LINE_AA,
-        )
-
-        col_r = (100, 255, 100) if right_visible else (140, 140, 150)
-        status_r = "WIDOCZNA!" if right_visible else "UKRYTA (wychyl sie w LEWO!)"
-        cv2.putText(
-            canvas,
-            f"Prawa kostka (X=+205mm): {status_r}",
-            (25, 152),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            col_r,
-            2,
-            cv2.LINE_AA,
-        )
-
-        # Wskaźnik klatkarzu (FPS) w prawym górnym rogu okna 3D
+        # 4. Wskaźnik klatkażu (FPS) w prawym górnym rogu okna 3D
         fps_col = (80, 255, 80) if display_fps >= 45.0 else ((0, 220, 255) if display_fps >= 25.0 else (60, 60, 255))
         fps_text = (
             f"FPS: {display_fps:4.1f} ({frame_time_ms:4.1f} ms)"
@@ -332,7 +586,7 @@ class VirtualWindowRenderer:
         )
         cv2.putText(canvas, fps_text, (self.win_w - 280, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.65, fps_col, 2, cv2.LINE_AA)
 
-        # 6. Miniaturowy podgląd kamery PiP
+        # 5. Miniaturowy podgląd kamery PiP
         if camera_frame is not None:
             pip_w, pip_h = 240, 135
             pip_frame = cv2.flip(cv2.resize(camera_frame, (pip_w, pip_h)), 1)

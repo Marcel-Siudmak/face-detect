@@ -9,7 +9,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import cv2
 
-from src.camera import init_camera
+from src.camera import init_camera, select_camera_source
 from src.hud import draw_hud
 from src.protocol import HeadTrackerUDPClient
 from src.tracker import FaceTracker
@@ -22,10 +22,12 @@ def main():
     parser.add_argument("--udp", action="store_true", help="Nadawaj współrzędne 3D przez UDP (127.0.0.1:4242)")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Host docelowy UDP (domyślnie 127.0.0.1)")
     parser.add_argument("--port", type=int, default=4242, help="Port UDP (domyślnie 4242)")
+    parser.add_argument("--camera", type=int, default=None, help="Indeks kamery (pomija menu wyboru)")
     args = parser.parse_args()
 
     print("=== Inicjalizacja Trackera Twarzy (Tryb Diagnostyczny HUD) ===")
-    cap = init_camera()
+    cam_idx = args.camera if args.camera is not None else select_camera_source()
+    cap = init_camera(camera_index=cam_idx)
     tracker = FaceTracker()
 
     udp_client = None
